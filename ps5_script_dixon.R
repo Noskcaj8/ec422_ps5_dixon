@@ -155,6 +155,15 @@ penalized_race <- function(target) {
 penalized_race("UNRATE")  # should match your results in 2.4
 penalized_race("HOUST")
 
+#Bundle slow chunks
+saveRDS(list(
+  unrate_results = unrate_results,
+  e_ar = e_ar, e_lasso = e_lasso,                      # for the DM test
+  n_kept_df = tibble(date = fm_u$date[origins], n_kept = n_kept),
+  houst_race = penalized_race("HOUST"),
+  unrate_race_check = penalized_race("UNRATE")
+), "results/part2_results.rds")
+
 #3.1a
 elec <- vic_elec |>
   index_by(Date = as_date(Time)) |>
