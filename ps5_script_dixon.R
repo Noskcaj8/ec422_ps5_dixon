@@ -1,0 +1,214 @@
+library(tidyverse)
+library(fpp3)
+library(glmnet)
+library(ranger)
+library(xgboost)
+library(fredr)
+library(pROC)
+
+#2.1a
+fm <- read_csv("data/fredmd_transformed.csv", show_col_types = FALSE)
+dim(fm)
+
+fm_u <- fm |>
+  mutate(y_next = lead(UNRATE)) |>  # next month's change in the unemployment rate
+  filter(!is.na(y_next))
+
+X <- fm_u |>
+  select(-date, -y_next) |>
+  as.matrix()  # predictors: all series this month
+
+y <- fm_u$y_next  # target: next month's change
+
+train <- fm_u$date < as.Date("1979-12-01")  # 1960-1979
+val <- fm_u$date >= as.Date("1979-12-01") & fm_u$date < as.Date("1989-12-01")  # 1980-1989
+
+X_train <- X[train, ]
+y_train <- y[train]
+X_val <- X[val, ]
+y_val <- y[val]
+
+#2.1b
+mean(y_train)
+mean(y_val)
+
+#2.2
+grid <- 10^seq(2, -3, length.out = 60)
+
+fit_lasso <- glmnet(X_train, y_train, alpha = 1, lambda = grid)
+fit_ridge <- glmnet(X_train, y_train, alpha = 0, lambda = grid)
+
+validation <- bind_rows(
+  tibble(method = "Lasso", lambda = grid,
+         rmse = sqrt(colMeans((y_val - predict(fit_lasso, X_val))^2))),
+  tibble(method = "Ridge", lambda = grid,
+         rmse = sqrt(colMeans((y_val - predict(fit_ridge, X_val))^2)))
+)
+
+ggplot(validation, aes(lambda, rmse, color = method)) +
+  geom_line() +
+  scale_x_log10() +
+  labs(title = "Validation RMSE, 1980-1989", x = "lambda (log scale)", y = "RMSE", color = NULL) +
+  theme_minimal()
+
+lam_lasso <- grid[which.min(validation$rmse[validation$method == "Lasso"])]
+lam_ridge <- grid[which.min(validation$rmse[validation$method == "Ridge"])]
+c(lasso = lam_lasso, ridge = lam_ridge)
+
+#2.3
+first <- fm_u$date < as.Date("1989-12-01")
+
+b <- coef(glmnet(X[first, ], y[first], alpha = 1, lambda = grid), s = lam_lasso)
+
+kept <- tibble(series = rownames(b), beta = b[, 1]) |>
+  filter(series != "(Intercept)", beta != 0) |>
+  arrange(desc(abs(beta)))
+
+kept
+nrow(kept)
+
+#2.4
+origins <- which(fm_u$date >= as.Date("1989-12-01"))
+
+own <- X[, "UNRATE"]  # this month's change in unemployment, for the AR(1)
+
+e_ar <- e_ridge <- e_lasso <- n_kept <- numeric(length(origins))
+
+for (j in seq_along(origins)) {
+  T <- origins[j]
+  tr <- 1:(T - 1)  # rows in this training sample
+  
+  e_ar[j] <- y[T] - sum(coef(lm(y[tr] ~ own[tr])) * c(1, own[T]))
+  
+  f_r <- glmnet(X[tr, ], y[tr], alpha = 0, lambda = grid)
+  f_l <- glmnet(X[tr, ], y[tr], alpha = 1, lambda = grid)
+  
+  e_ridge[j] <- y[T] - predict(f_r, X[T, ], s = lam_ridge)
+  e_lasso[j] <- y[T] - predict(f_l, X[T, ], s = lam_lasso)
+  
+  n_kept[j] <- sum(coef(f_l, s = lam_lasso)[-1] != 0)
+}
+
+#2.4a
+unrate_results <- tibble(
+  Model = c("AR(1)", "Ridge", "Lasso"),
+  RMSE = sqrt(c(mean(e_ar^2), mean(e_ridge^2), mean(e_lasso^2))),
+  MAE = c(mean(abs(e_ar)), mean(abs(e_ridge)), mean(abs(e_lasso)))
+)
+unrate_results
+
+#2.4b
+forecast::dm.test(e_ar, e_lasso, h = 1, power = 2)
+
+#2.4c
+tibble(date = fm_u$date[origins], n_kept = n_kept) |>
+  ggplot(aes(date, n_kept)) +
+  geom_line() +
+  labs(title = "Number of Series Kept by the Lasso Over Time",
+       x = NULL, y = "Series kept") +
+  theme_minimal()
+
+#2.5
+penalized_race <- function(target) {
+  d <- fm |>
+    mutate(y_next = lead(.data[[target]])) |>
+    filter(!is.na(y_next))
+  
+  X <- d |>
+    select(-date, -y_next) |>
+    as.matrix()
+  
+  y <- d$y_next
+  own <- X[, target]
+  
+  train <- d$date < as.Date("1979-12-01")
+  val <- d$date >= as.Date("1979-12-01") & d$date < as.Date("1989-12-01")
+  
+  lam <- c(ridge = 0, lasso = 1) |>  # choose lambda on the validation sample
+    map_dbl(function(a) {
+      f <- glmnet(X[train, ], y[train], alpha = a, lambda = grid)
+      grid[which.min(colMeans((y[val] - predict(f, X[val, ]))^2))]
+    })
+  
+  origins <- which(d$date >= as.Date("1989-12-01"))
+  e_ar <- e_ridge <- e_lasso <- numeric(length(origins))
+  
+  for (j in seq_along(origins)) {
+    T <- origins[j]
+    tr <- 1:(T - 1)
+    
+    e_ar[j] <- y[T] - sum(coef(lm(y[tr] ~ own[tr])) * c(1, own[T]))
+    
+    f_r <- glmnet(X[tr, ], y[tr], alpha = 0, lambda = grid)
+    f_l <- glmnet(X[tr, ], y[tr], alpha = 1, lambda = grid)
+    
+    e_ridge[j] <- y[T] - predict(f_r, X[T, ], s = lam["ridge"])
+    e_lasso[j] <- y[T] - predict(f_l, X[T, ], s = lam["lasso"])
+  }
+  
+  tibble(target,
+         RMSE_AR = sqrt(mean(e_ar^2)),
+         RMSE_ridge = sqrt(mean(e_ridge^2)),
+         RMSE_lasso = sqrt(mean(e_lasso^2)))
+}
+
+penalized_race("UNRATE")  # should match your results in 2.4
+penalized_race("HOUST")
+
+#3.1a
+elec <- vic_elec |>
+  index_by(Date = as_date(Time)) |>
+  summarise(
+    Peak = max(Demand) / 1e3,       # peak half-hourly demand (GW)
+    Temp = max(Temperature),         # daily max temperature (C)
+    Holiday = any(Holiday)) |>
+  mutate(
+    Day = wday(Date, label = TRUE),  # day of the week
+    Lag1 = lag(Peak, 1),             # yesterday's peak
+    Lag7 = lag(Peak, 7),             # peak one week ago
+    TempLag1 = lag(Temp, 1)) |>      # yesterday's max temperature
+  filter(!is.na(Lag7)) |>
+  as_tibble()
+
+#3.1b
+ggplot(elec, aes(Temp, Peak)) +
+  geom_point(alpha = 0.4) +
+  labs(title = "Daily Peak Electricity Demand vs. Daily Max Temperature",
+       x = "Max Temperature (°C)", y = "Peak Demand (GW)") +
+  theme_minimal()
+
+#3.2
+features <- c("Day", "Holiday", "Temp", "Lag1", "Lag7")
+
+xgb_matrix <- function(d, feats) {
+  d |>
+    select(all_of(feats)) |>
+    mutate(Day = as.integer(Day), Holiday = as.numeric(Holiday)) |>
+    as.matrix()
+}
+
+fit_xgb <- function(d, depth, eta, rounds) {
+  xgboost(
+    data = xgb_matrix(d, features), label = d$Peak,
+    nrounds = rounds, max_depth = depth, eta = eta,
+    nthread = 1, verbose = 0)
+}
+
+tr <- filter(elec, year(Date) == 2012)
+va <- filter(elec, year(Date) == 2013)
+
+xgb_grid <- expand_grid(
+  depth = c(2, 4, 6),
+  eta = c(0.05, 0.3),
+  rounds = c(100, 500))
+
+xgb_grid$val_rmse <- NA
+
+for (i in 1:nrow(xgb_grid)) {
+  m <- fit_xgb(tr, xgb_grid$depth[i], xgb_grid$eta[i], xgb_grid$rounds[i])
+  xgb_grid$val_rmse[i] <- sqrt(mean((va$Peak - predict(m, xgb_matrix(va, features)))^2))
+}
+
+xgb_grid <- arrange(xgb_grid, val_rmse)
+xgb_grid
+best <- xgb_grid[1, ]
