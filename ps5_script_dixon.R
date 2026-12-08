@@ -296,6 +296,13 @@ for (k in seq_along(refit_dates)) {
 
 elec_accuracy(elec_fc2)
 
+#Bundle slow chunks
+saveRDS(list(
+  xgb_grid = xgb_grid, best = best,
+  elec_fc = elec_fc, elec_fc2 = elec_fc2
+), "results/part3_results.rds")
+
+
 #4.1a
 ids <- c("USREC", "GS10", "TB3MS", "UNRATE")
 
