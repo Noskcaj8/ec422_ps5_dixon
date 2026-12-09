@@ -140,4 +140,59 @@ On the five days that set new all-time demand records, the random forest badly u
 ```{r}
 part3$elec_fc2 |> elec_accuracy() |> knitr::kable(digits = 3)
 ```
+Adding yesterday's temperature helps the two models very differently. Quadratic RMSE improves by 19%, while boosting only improves by 4% which flips the rankings making quadratic now the best model overall. The quadratic regression had no way to represent heat buildup effects before this feature existed, so adding it filled a real gap. Boosting, being flexible, had likely already captured some of the buildup effect, through interactions between Lag1 and Temp. This shows that a well chosen feature grounded in knowledge of the target variable can matter more than model flexibility. Meaning a simple but correcly specified model with the right features can beat a fancier one that's missing an important feature. 
 
+## Forecasting Recessions 
+
+```{r}
+#| label: setup-rec
+library(ranger)
+
+rec_raw <- read_csv("data/recession_data.csv", show_col_types = FALSE)
+
+score <- function(fc) {
+  fc |> pivot_longer(bench:forest, names_to = "Model", values_to = "p") |>
+    group_by(Model) |>
+    summarise(Brier = mean((y - p)^2), AUC = as.numeric(auc(y, p, quiet = TRUE)))
+}
+
+rec_fc_3 <- readRDS("results/rec_fc_3.rds")
+rec_fc_12 <- readRDS("results/rec_fc_12.rds")
+```
+
+```{r}
+glimpse(rec_raw)
+```
+
+4.3
+```{r}
+score(rec_fc_3) |> knitr::kable(digits = 3)
+score(rec_fc_12) |> knitr::kable(digits = 3)
+```
+a. The best predictor flips with the horizon. The unemployment change wins at h=3, while the term spread wins at h=12. Neither single predictor beats the benchmark model at both horizons, only logit_both does. Economically, the unemployment change is a coincident signal, because unemployment typically rises once a downturn is already underway. This makes it useful at short horizons but uninformative a year out. The term-spread is foward-looking as it reflects markets pricing in future rate cuts in anticipation of a slowdown. It's a signal that emerges before the recession itself, giving it more power at the longer horizon. 
+
+b. The random forest is competitive on AUC, but not Brier score, where it never beats the best logit and barely beats the benchmark. This is proof of the rare event, small sample part of the problem. Over about 45 years, there are only a handful of distinct recession episodes, even though many individual months are flagged. A flexible method that likes a lot of data like a random forest overfits features of the few recessions that have been seen. While a simple 1-2 parameter logit generalizes more reliably from little independent variation. 
+
+4.4a
+```{r}
+rec_fc_3 |> ggplot(aes(target)) +
+  geom_area(aes(y = y), fill = "grey85") +
+  geom_line(aes(y = logit_unemp), color = "#D55E00") + theme_minimal()
+```
+The forecast doesn't provide much advance warning. The orange probability lines spike after the grey shaded recession periods rather than before. The probability only starts climbing as the recession begins, giving little lead time before the recession is already happening. This is consistent with our initial thought of unemployment being a coincidental signal. So by the time the signal moves, the recession is already underway. For a policy maker hoping to prevent a recession, this isn't that helpful. This model is better for quickly confirming that a recession is already in progress.
+
+4.4b
+```{r}
+roc_3 <- roc(rec_fc_3$y, rec_fc_3$logit_unemp, quiet = TRUE)
+plot(roc_3, legacy.axes = TRUE)
+rec_fc_3 |> mutate(bin = cut(logit_unemp, c(0, 0.1, 0.2, 0.4, 1))) |>
+  group_by(bin) |> summarise(months = n(), avg_forecast = mean(logit_unemp), share_recession = mean(y)) |>
+  knitr::kable(digits = 3)
+```
+The ROC curve bows above the diagonal which reflects it's strong AUC, meaning the model ranks recession-adjacent months above safe ones well across any threshold. But the forecasts are not well calibrated, and the errors don't run in one consistent direction. In the lowest bin the model overstates risk, the 0.1-0.2 bin is well calibrated, the 0.2-0.4 bin understates risk a lot, and the top bin overstates risk again. The two bins with the worst calibration have the smallest amount of observations, so this could resemble sampling noise. But it's still a real issue in terms of trusting the model's exact probabilities, even though it ranks risk well.  
+
+4.4c
+```{r}
+rec_fc_3 |> summarise(TPR = mean(logit_unemp[y == 1] > 0.25), FPR = mean(logit_unemp[y == 0] > 0.25)) |> knitr::kable(digits = 3)
+```
+At the 25% threshold, TPR = 0.491 and FPR = 0.058. So among months that actually preceded a recession by 3 months, the rule correctly flagged it about half the time, and among months that did not, the rule incorrectly flagged it about 6 percent of the time. This is a conservative rule, few false alarms but misses half of the actual recessions. If missing a recession is far more costly than a false alarm, the manufacturer should lower the threshold. Accepting more false alarms in this case in exchange for a meaningfully higher true positive rate makes the most sense. 
