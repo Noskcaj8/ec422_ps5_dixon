@@ -88,4 +88,56 @@ bind_rows(part2$unrate_race_check, part2$houst_race) |> knitr::kable(digits = 4)
 ```
 For housing starts, the lasso basically ties the AR(1) while ridge does a lot worse. This reflects the distinction between sparse vs. dense. HOUST enters in log levels and is very persistent which is a sparse problem, essentially one predictor which is the series' own current value, carries nearly all the signal and the other 120 series add a little. The AR(1) is built for this exactly, putting all its weight on the own-lag. The lasso can basically do the same thing by asigning a large coefficient to HOUST and shrinking the other predictors to 0, which is why it scores so close to AR(1). Ridge can't do this because it's made to shrink every coefficient together and never set any coefficient exactly to zero. So instead of the own-lag having the largest coefficient that it deserves, ridge dilutes it and spreads weight across all the irrelevant predictors instead. In a sparse problem this is bad because it waters down the one signal that matters. This is the opposite of the unemployment case which is a dense problem (many series each contribute a little), where ridge's process of shrinking everything but dropping nothing has the advantage. 
 
+## Peak Electricity Demand
+
+```{r}
+#| label: setup-elec
+elec <- vic_elec |>
+  index_by(Date = as_date(Time)) |>
+  summarise(Peak = max(Demand) / 1e3, Temp = max(Temperature), Holiday = any(Holiday)) |>
+  mutate(Day = wday(Date, label = TRUE), Lag1 = lag(Peak, 1), Lag7 = lag(Peak, 7),
+         TempLag1 = lag(Temp, 1)) |>
+  filter(!is.na(Lag7)) |> as_tibble()
+
+features <- c("Day", "Holiday", "Temp", "Lag1", "Lag7")
+features2 <- c(features, "TempLag1")
+
+elec_accuracy <- function(fc) {
+  fc |> pivot_longer(-c(Date, Actual), names_to = "Model", values_to = "Forecast") |>
+    group_by(Model) |> summarise(RMSE = sqrt(mean((Actual - Forecast)^2)), MAE = mean(abs(Actual - Forecast))) |>
+    arrange(RMSE)
+}
+
+part3 <- readRDS("results/part3_results.rds")
+```
+
+3.1
+```{r}
+ggplot(elec, aes(Temp, Peak)) + geom_point(alpha = 0.4) + theme_minimal()
+```
+Peak demand has a U-shaped relationship with temperature: elevated on cold days (heating), lowest around 20-22 degrees celsius (the comfort zone), and rising sharply, steeper than the cold side, on hot days (AC). The U-shape is why a plain linear model in Temp fits poorly, testing a quadratic term would be better. 
+
+3.2
+```{r}
+part3$xgb_grid |> knitr::kable(digits = 3)
+```
+This code tries 12 combinations. The best is depth = 2, eta = 0.3, rounds = 100. Comparing the best RMSE within each depth, shallower trees do better because of their modest training sample. Deeper trees overfit before they add useful signals. 
+
+3.3a
+```{r}
+part3$elec_fc |> elec_accuracy() |> knitr::kable(digits = 3)
+```
+Boosting wins, barely ahead of quadratic and forest, with linear well behind and seasonal random walk even worse. This is consistent with what we saw in class for total daily demand. A plain linear model misses the U-shaped temperature relationship, while methods that capture nonlinearity perform much better. Boosting's edge over quadratic is smaller here because the quadratic model alrwady had the right functional form built in by hand.
+
+3.3b
+```{r}
+max(elec$Peak[year(elec$Date) <= 2013])
+part3$elec_fc |> filter(Actual > max(elec$Peak[year(elec$Date) <= 2013])) |> knitr::kable(digits = 3)
+```
+On the five days that set new all-time demand records, the random forest badly underpredicts, boosting undershoots modestly, and the quadratic regression tracks or overshoots the actual record. This is the extrapolation limit of tree-based methods. Their predictors are built from averages of training data, so they can't forecast beyond the range of outcomes seen in training, while a continuous regression curve can do it smoothly. For a grid operator, this matters because record breaking days are when accurate forecasts are the most crucial. The best model by average accuracy (boosting) is the wrong tool when the stakes are the highest. 
+
+3.4
+```{r}
+part3$elec_fc2 |> elec_accuracy() |> knitr::kable(digits = 3)
+```
 
